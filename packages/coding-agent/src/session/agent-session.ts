@@ -4160,7 +4160,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#reconcileEvalPreludeSetting("disassembler.backend", backend !== undefined),
 		);
 		cfgBrowserIdleCloseSec.listen(this, seconds => {
-			const ownerId = this.sessionManager.getSessionId() ?? "";
+			const ownerId = this.#eval.getKernelOwnerId();
+			if (!ownerId) return;
 			// Any change invalidates the armed deadline: cancel first (its
 			// sequence bump stops an in-flight sweep re-arming the old
 			// value), then re-arm under the new one. A non-positive value

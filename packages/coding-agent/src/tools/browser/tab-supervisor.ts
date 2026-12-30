@@ -2522,7 +2522,7 @@ export function isIdleCloseCandidate(tab: TabSession, ownerId: string, nowMs: nu
  */
 export async function releaseIdleTabsForOwner(
 	ownerId: string,
-	opts: { idleMs: number } & ReleaseTabOptions = { idleMs: 0 },
+	opts: { idleMs: number; retryMs?: number } & ReleaseTabOptions = { idleMs: 0 },
 ): Promise<number> {
 	if (!ownerId) return 0;
 	const now = Date.now();
@@ -2557,7 +2557,7 @@ export async function releaseIdleTabsForOwner(
 		// cancelled mid-sweep. Sweeps only fire on turns, opens, and timer
 		// callbacks, so without re-arming the survivors would never close.
 		if ((idleCloseCancelSeq.get(ownerId) ?? 0) <= sweepSeq) {
-			armIdleCloseForOwner(ownerId, opts.idleMs);
+			armIdleCloseForOwner(ownerId, opts.idleMs, opts.retryMs);
 		}
 	}
 	return count;
@@ -2634,9 +2634,7 @@ export function armIdleCloseForOwner(ownerId: string, idleMs: number, retryMs: n
 	const wait = delay <= 0 ? retryMs : Math.min(delay, 2_147_483_647);
 	const timer = setTimeout(() => {
 		idleCloseTimers.delete(ownerId);
-		void releaseIdleTabsForOwner(ownerId, { idleMs })
-			.then(() => armIdleCloseForOwner(ownerId, idleMs, retryMs))
-			.catch(() => undefined);
+		void releaseIdleTabsForOwner(ownerId, { idleMs, retryMs }).catch(() => undefined);
 	}, wait);
 	timer.unref();
 	idleCloseTimers.set(ownerId, timer);

@@ -1,5 +1,6 @@
 // #8246: settle freezes only session-owned, non-persistent headless tabs.
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CmuxKind } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/rpc";
 import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/socket-client";
@@ -7,6 +8,7 @@ import { acquireBrowser, holdBrowser, releaseBrowser } from "@oh-my-pi/pi-coding
 import type { BrowserHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import {
 	acquireTab,
+	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
 	earliestIdleCloseInMs,
 	ensureSpawnedKilledForTest,
@@ -475,6 +477,52 @@ describe("browser settle — lifecycle freeze via CDP", () => {
 			expect(second.tab.targetId).not.toBe(first.tab.targetId);
 			expect(second.tab.frozen).toBe(false);
 			expect(second.tab.ownerSessionId).toBe("session-A");
+		});
+
+		it("does not rearm a survivor when idle close is disabled during a timer-fired teardown", async () => {
+			const ownerSessionId = "session-timer-cancel";
+			const terminating = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			mockCmuxSocket();
+			const browser = await acquireBrowser(makeKind("timer-cancel"), { cwd: "/tmp" });
+			holdBrowser(browser);
+			const { tab: due } = makeStubTab({
+				name: "timer-due",
+				ownerSessionId,
+				lastActivityAt: Date.now() - 120_000,
+				browser,
+				connectionScoped: true,
+				uploadDir: `/tmp/omp-test-${crypto.randomUUID()}`,
+				worker: {
+					send() {
+						throw new Error("worker disconnected");
+					},
+					terminate() {
+						terminating.resolve();
+						return finish.promise;
+					},
+				},
+			});
+			const { tab: survivor } = makeStubTab({ name: "timer-survivor", ownerSessionId });
+			const tabs = getTabsMapForTest();
+			tabs.set(due.name, due);
+			tabs.set(survivor.name, survivor);
+			try {
+				armIdleCloseForOwner(ownerSessionId, 60_000, 1);
+				await terminating.promise;
+				cancelIdleCloseForOwner(ownerSessionId);
+				const joined = releaseTab(due.name);
+				finish.resolve();
+				await joined;
+				await setImmediate(); // Drain the timer callback's continuations after the joined teardown.
+				expect(tabs.has(due.name)).toBe(false);
+				expect(tabs.get(survivor.name)).toBe(survivor);
+				expect(hasIdleCloseTimerForTest(ownerSessionId)).toBe(false);
+			} finally {
+				finish.resolve();
+				cancelIdleCloseForOwner(ownerSessionId);
+				tabs.delete(survivor.name);
+			}
 		});
 
 		it("settle is a no-op for unknown owners", async () => {
