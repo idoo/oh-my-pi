@@ -7,10 +7,12 @@
  */
 
 import { expect, test } from "bun:test";
-import { createRoot, isUiNode, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { createRoot, isUiNode, type JSXNode, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/styles/transcript/read-group";
+import { Transcript } from "../../../src/ui/shell/transcript";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../../src/ui/transcript/read-group";
+import { COLLECT_DEADLINE_MS, collected } from "../../helpers/gc";
 import { nativeShell } from "../../helpers/native-shell";
 function result(text: string, details?: Record<string, unknown>, isError = false): ReadResult {
 	return { content: [{ type: "text", text }], details, isError };
@@ -57,6 +59,42 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		expect(block().children()[0]).toBe(row);
 		expect(propsOf(row).target).toBe("Read");
 	});
+
+	test(
+		"clearing the transcript releases grouped reads and their results while display preferences stay live",
+		async () => {
+			const transcript = new Transcript();
+			const activity = signal<"full" | "concise">("full");
+
+			function appendRead() {
+				// As in the live transcript, the group is created outside the mounted block's scope.
+				const group = new ReadGroup();
+				const block = transcript.append(
+					() => {
+						group.setPresenter(() => activity());
+						return ReadGroupBlock({ group });
+					},
+					{ compact: group.compact },
+				);
+				group.updateArgs({ path: "src/a.ts" }, "a");
+				const full = result("file contents");
+				group.updateResult(full, false, "a");
+				expect(block.compact()).toBe(false);
+				activity.set("concise");
+				expect(block.compact()).toBe(true);
+				return { groupRef: new WeakRef(group), resultRef: new WeakRef(full) };
+			}
+
+			const { groupRef, resultRef } = appendRead();
+			transcript.clear();
+			expect(await collected(groupRef, COLLECT_DEADLINE_MS)).toBe(true);
+			expect(await collected(resultRef, COLLECT_DEADLINE_MS)).toBe(true);
+			// Keep both long-lived roots reachable through collection.
+			expect(activity()).toBe("concise");
+			expect(transcript.length).toBe(0);
+		},
+		2 * COLLECT_DEADLINE_MS + 5_000,
+	);
 
 	test("opening a grouped Markdown preview leaves the other read folded", async () => {
 		const group = new ReadGroup({ showContentPreview: true });
