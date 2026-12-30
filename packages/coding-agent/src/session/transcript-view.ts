@@ -160,6 +160,9 @@ interface CallResult {
 	isError: boolean;
 }
 
+/** Share lazy results only between renders of the same transcript query. */
+export type TranscriptResultCache = Map<ToolResultMessage, CallResult>;
+
 /** An event outside the user–assistant exchange, already one line: `[irc] A → B: …`. */
 interface NoteItem {
 	kind: "note";
@@ -219,7 +222,7 @@ export function renderTranscriptRecords(
 				builder.call(record.at, record.tool ?? "tool", record.callId, record.args ?? "{}");
 				break;
 			case TranscriptRecordKind.Result:
-				builder.result(record.at, record.tool, record.callId, text, record.isError === true);
+				builder.result(record.tool, record.callId, { at: record.at, text, isError: record.isError === true });
 				break;
 		}
 	}
@@ -234,6 +237,7 @@ export function renderTranscriptRecords(
 export function renderTranscriptMessages(
 	messages: readonly AgentMessage[],
 	options: TranscriptViewOptions,
+	resultCache?: TranscriptResultCache,
 ): TranscriptView {
 	const builder = new TurnBuilder();
 	const omitThinking =
@@ -289,9 +293,15 @@ export function renderTranscriptMessages(
 				}
 				break;
 			}
-			case "toolResult":
-				builder.result(at, message.toolName, message.toolCallId, message, message.isError);
+			case "toolResult": {
+				let result = resultCache?.get(message);
+				if (!result) {
+					result = { at, text: message, isError: message.isError };
+					resultCache?.set(message, result);
+				}
+				builder.result(message.toolName, message.toolCallId, result);
 				break;
+			}
 			default: {
 				const line = formatHistoryEventLine(omitThinking ? diagnosticTranscriptMessage(message) : message);
 				if (line !== undefined) builder.note(at, line);
@@ -338,17 +348,10 @@ class TurnBuilder {
 	}
 
 	/** A call's result, joined to its call; a result whose call is not in view stands alone. */
-	result(
-		at: number,
-		tool: string | undefined,
-		callId: string | undefined,
-		text: CallResult["text"],
-		isError: boolean,
-	): void {
-		const result = { at, text, isError };
+	result(tool: string | undefined, callId: string | undefined, result: CallResult): void {
 		const item = callId ? this.#calls.get(callId) : undefined;
 		if (item && !item.result) item.result = result;
-		else this.#add({ kind: "call", at, tool: tool ?? "tool", args: undefined, result });
+		else this.#add({ kind: "call", at: result.at, tool: tool ?? "tool", args: undefined, result });
 	}
 
 	#add(item: Item): void {

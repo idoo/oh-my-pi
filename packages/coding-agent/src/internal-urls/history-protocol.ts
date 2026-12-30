@@ -41,6 +41,7 @@ import {
 	type TranscriptDetail,
 	type TranscriptDetails,
 	type TranscriptKind,
+	type TranscriptResultCache,
 	type TranscriptViewOptions,
 } from "../session/transcript-view";
 import {
@@ -718,10 +719,12 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			// A view option reads the branch as `history://<id>` does, compacted turns included.
 			const options = historyViewOptions(url, "# Current branch", reader);
 			const summaryThinking = (options.detail.thinking ?? "omit") !== "omit";
-			let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options);
+			const resultCache: TranscriptResultCache | undefined =
+				options.detail.thinking === "auto" && Number.isFinite(options.budget) ? new Map() : undefined;
+			let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options, resultCache);
 			// A budget can settle `thinking:auto` on omit; archived reasoning in summaries goes with it.
 			if (summaryThinking && view.detail.thinking === "omit") {
-				view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options);
+				view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options, resultCache);
 			}
 			content = view.text;
 			note = "Source: caller-bound live session branch (transcript view)";

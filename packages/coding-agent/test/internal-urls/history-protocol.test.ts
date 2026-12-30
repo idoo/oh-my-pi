@@ -928,21 +928,39 @@ describe("history:// protocol", () => {
 			{ type: "message", id: "ask", message: userMessage("read the notes") },
 			{ type: "message", id: "call", message: toolCall("old", "read", { path: "notes.txt" }) },
 			{ type: "message", id: "result", message: result },
+			{
+				type: "message",
+				id: "reply",
+				message: assistant([
+					{ type: "thinking", thinking: "deliberating ".repeat(60) },
+					{
+						type: "text",
+						text: "The notes are missing. Check whether notes.txt was renamed, moved into a subdirectory, or saved outside the project.",
+					},
+				]),
+			},
 			{ type: "message", id: "next", message: userMessage("next question") },
 		]) as SessionEntry[];
 		const read = (query: string) =>
 			InternalUrlRouter.instance().resolve(`history://current/full?${query}`, {
 				experimentalContextManagement: true,
 				getSessionBranch: () => entries,
+				session: { getActiveModel: () => getBundledModel("openai", "gpt-4o-mini") } as unknown as ToolSession,
 			});
 
 		expect((await read("turns=-1")).content).toContain("next question");
 		expect(reads).toBe(0);
 
-		const first = await read("turns=1&detail=full");
+		const first = await read("turns=1&detail=full,thinking:auto");
 		expect(first.content).toContain(`call read ✗${formatNumber(output.length)}`);
 		expect(first.content).toContain(`result: ${output}`);
+		expect(first.content).toContain("deliberating");
 		expect(reads).toBe(1);
+
+		const tight = await read("turns=1&detail=thinking:auto&budget=500");
+		expect(tight.content).toContain("thinking omit");
+		expect(tight.content).not.toContain("deliberating");
+		expect(reads).toBe(2);
 		expect(Object.getOwnPropertyDescriptor(result, "content")?.get).toBeDefined();
 	});
 
