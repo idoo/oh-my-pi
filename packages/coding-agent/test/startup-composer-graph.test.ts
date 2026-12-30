@@ -48,6 +48,12 @@ describe("startup composer prepaint graph", () => {
 		]);
 	});
 
+	it("keeps internal URL routing out of browser tab worker startup", async () => {
+		const modules = await importedModules("src/tools/browser/tab-worker.ts");
+		expect(modules.some(module => module.endsWith("/tools/browser/tab-worker.ts"))).toBe(true);
+		expectGraphExcludes(modules, [/internal-urls\/(?:router|url-filesystem)\.ts$/]);
+	});
+
 	const featureOnly = [
 		/coding-agent\/src\/cursor(?:-bridge-tools)?\.ts$/,
 		/irc\/mesh-link\.ts$/,

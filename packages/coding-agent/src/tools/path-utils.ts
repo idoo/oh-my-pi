@@ -25,11 +25,25 @@ import {
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
 } from "@oh-my-pi/pi-utils";
-import { InternalUrlRouter } from "../internal-urls";
+import type * as InternalUrls from "../internal-urls";
 import rootSearchRefusedTemplate from "../prompts/tools/root-search-refused.md" with { type: "text" };
-import { type InternalUrlFilesystem, joinUrlPath, UrlFsError } from "../internal-urls/url-filesystem";
+import type * as UrlFilesystem from "../internal-urls/url-filesystem";
 import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "./tool-errors";
+
+// Browser workers use ordinary paths without needing the internal protocol handlers.
+function getInternalUrlRouter(): InternalUrls.InternalUrlRouter {
+	const { InternalUrlRouter }: typeof InternalUrls = require("../internal-urls");
+	return InternalUrlRouter.instance();
+}
+
+function getUrlFilesystem(): typeof UrlFilesystem {
+	return require("../internal-urls/url-filesystem") as typeof UrlFilesystem;
+}
+
+function canHandleInternalUrl(value: string): boolean {
+	return value.includes(":") && getInternalUrlRouter().canHandle(value);
+}
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
@@ -95,7 +109,7 @@ function normalizeAtPrefix(filePath: string): string {
 		// Windows absolute paths (drive letters / UNC / root-relative)
 		path.win32.isAbsolute(withoutAt) ||
 		// Internal URL shorthands
-		InternalUrlRouter.instance().canHandle(withoutAt)
+		canHandleInternalUrl(withoutAt)
 	) {
 		return withoutAt;
 	}
@@ -316,7 +330,7 @@ export function splitPathAndSelPreferringLiteralSync(rawPath: string, cwd: strin
 }
 
 function assertNotInternalUrl(expanded: string, original: string): void {
-	if (!InternalUrlRouter.instance().canHandle(expanded)) return;
+	if (!canHandleInternalUrl(expanded)) return;
 	throw new Error(
 		`Path "${original}" uses internal scheme "${extractUriScheme(expanded)}://" and must be resolved through the proper protocol handler, not as a filesystem path.`,
 	);
@@ -324,7 +338,7 @@ function assertNotInternalUrl(expanded: string, original: string): void {
 
 /** Whether `filePath` (after `@`/single-slash alias normalization) is a URL of a registered internal scheme. */
 export function isInternalUrlPath(filePath: string): boolean {
-	return InternalUrlRouter.instance().canHandle(expandPath(filePath));
+	return canHandleInternalUrl(expandPath(filePath));
 }
 
 /**
@@ -531,7 +545,7 @@ export function formatPathRelativeToCwd(
 	options: { trailingSlash?: boolean } = {},
 ): string {
 	const resolvedCwd = path.resolve(cwd);
-	const normalized = InternalUrlRouter.instance().normalize(filePath);
+	const normalized = getInternalUrlRouter().normalize(filePath);
 	if (isInternalUrlPath(normalized)) {
 		return options.trailingSlash && !normalized.endsWith("/") ? `${normalized}/` : normalized;
 	}
@@ -567,7 +581,7 @@ export function stripOuterDoubleQuotes(input: string): string {
  * @throws {ToolError} naming the root and what to search instead.
  */
 export function assertNotFilesystemRoot(searchPaths: Iterable<string>): void {
-	const router = InternalUrlRouter.instance();
+	const router = getInternalUrlRouter();
 	for (const searchPath of searchPaths) {
 		if (router.canHandle(searchPath)) continue;
 		const resolved = path.resolve(searchPath);
@@ -579,7 +593,7 @@ export function assertNotFilesystemRoot(searchPaths: Iterable<string>): void {
 
 /** Search root for a parsed base path: a registered internal URL as spelled (single-slash alias normalized), else {@link resolveToCwd}. */
 export function resolveSearchBase(basePath: string, cwd: string): string {
-	const router = InternalUrlRouter.instance();
+	const router = getInternalUrlRouter();
 	const url = router.normalize(basePath);
 	return router.canHandle(url) ? url : resolveToCwd(basePath, cwd);
 }
@@ -592,9 +606,9 @@ export function resolveSearchBase(basePath: string, cwd: string): string {
  */
 export function resolveSearchResultPath(base: string, rel: string): string {
 	if (rel === "") return base;
-	const router = InternalUrlRouter.instance();
+	const router = getInternalUrlRouter();
 	if (router.canHandle(rel) || path.isAbsolute(rel)) return rel;
-	return router.canHandle(base) ? joinUrlPath(base, rel) : path.resolve(base, rel);
+	return router.canHandle(base) ? getUrlFilesystem().joinUrlPath(base, rel) : path.resolve(base, rel);
 }
 
 /**
@@ -619,7 +633,7 @@ export function searchResultName(names: ReadonlyMap<string, string>, base: strin
 
 /** `target` relative to the host directory `base` with `/` separators; `target` itself when either is an internal URL. */
 export function relativeSearchResultPath(base: string, target: string): string {
-	const router = InternalUrlRouter.instance();
+	const router = getInternalUrlRouter();
 	if (router.canHandle(base) || router.canHandle(target)) return target;
 	return path.relative(base, target).replace(/\\/g, "/");
 }
@@ -714,7 +728,7 @@ const MISSING_OR_INVALID_URL_CODES = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG
 
 async function probeInternalUrlTarget(
 	url: string,
-	filesystem: InternalUrlFilesystem,
+	filesystem: UrlFilesystem.InternalUrlFilesystem,
 	requireDirectory = false,
 ): Promise<boolean> {
 	try {
@@ -724,12 +738,15 @@ async function probeInternalUrlTarget(
 		if (stat.absent === true) return false;
 		return !requireDirectory || stat.type === "directory";
 	} catch (err) {
-		return !(err instanceof UrlFsError && MISSING_OR_INVALID_URL_CODES.has(err.code));
+		return !(err instanceof getUrlFilesystem().UrlFsError && MISSING_OR_INVALID_URL_CODES.has(err.code));
 	}
 }
 
-async function internalUrlEntryResolves(entry: string, filesystem: InternalUrlFilesystem): Promise<boolean> {
-	const router = InternalUrlRouter.instance();
+async function internalUrlEntryResolves(
+	entry: string,
+	filesystem: UrlFilesystem.InternalUrlFilesystem,
+): Promise<boolean> {
+	const router = getInternalUrlRouter();
 	const peeledUrl = router.split(expandPath(entry)).path;
 	if (router.isGlob(peeledUrl)) {
 		let parsedUrl: ParsedSearchPath | undefined;
@@ -762,7 +779,7 @@ export async function splitDelimitedPathEntry(
 		 * the filesystem they search with. Omit it so a `;` inside one internal
 		 * URL cannot select an extra file.
 		 */
-		mixedLocalPaths?: InternalUrlFilesystem;
+		mixedLocalPaths?: UrlFilesystem.InternalUrlFilesystem;
 	} = {},
 ): Promise<string[] | null> {
 	const normalizedEntry = normalizePathLikeInput(entry);
@@ -870,7 +887,7 @@ export async function expandDelimitedPathEntries(
 	options: {
 		splitter?: PathEntrySplitter;
 		exclusionParts?: boolean;
-		mixedLocalPaths?: InternalUrlFilesystem;
+		mixedLocalPaths?: UrlFilesystem.InternalUrlFilesystem;
 	} = {},
 ): Promise<string[]> {
 	const expanded: string[] = [];
@@ -952,7 +969,7 @@ function decodeUrlGlobSegment(rawSegment: string, input: string): string {
  * anything but a registered URL.
  */
 function parseUrlSearchPath(input: string): ParsedSearchPath | undefined {
-	const router = InternalUrlRouter.instance();
+	const router = getInternalUrlRouter();
 	const url = router.normalize(input);
 	if (!router.canHandle(url)) return undefined;
 	if (!router.isGlob(url)) return { basePath: url };
@@ -1125,7 +1142,7 @@ function toScopeDisplay(items: string[], cwd: string, names?: ReadonlyMap<string
 async function resolveSearchPathItems(
 	pathItems: string[],
 	cwd: string,
-	filesystem: InternalUrlFilesystem,
+	filesystem: UrlFilesystem.InternalUrlFilesystem,
 	suffixGlob?: string,
 	fanOutFileItems = false,
 ): Promise<ResolvedMultiSearchPath | undefined> {
@@ -1133,7 +1150,7 @@ async function resolveSearchPathItems(
 		return undefined;
 	}
 
-	const router = InternalUrlRouter.instance();
+	const router = getInternalUrlRouter();
 	const parsedItems = await Promise.all(
 		pathItems.map(async item => {
 			const parsedPath = await parseSearchPathPreferringLiteral(item, cwd);
@@ -1212,7 +1229,7 @@ async function resolveSearchPathItems(
 export async function resolveExplicitSearchPaths(
 	pathItems: string[],
 	cwd: string,
-	filesystem: InternalUrlFilesystem,
+	filesystem: UrlFilesystem.InternalUrlFilesystem,
 	suffixGlob?: string,
 	fanOutFileItems = false,
 ): Promise<ResolvedMultiSearchPath | undefined> {
@@ -1287,7 +1304,7 @@ export async function partitionExistingPaths(
 	items: string[],
 	cwd: string,
 	splitter: (item: string) => { basePath: string },
-	filesystem: InternalUrlFilesystem,
+	filesystem: UrlFilesystem.InternalUrlFilesystem,
 ): Promise<PartitionedPaths> {
 	const settled = await Promise.all(
 		items.map(async item => {
@@ -1296,7 +1313,9 @@ export async function partitionExistingPaths(
 				await filesystem.stat(resolveSearchBase(basePath, cwd));
 				return { item, exists: true } as const;
 			} catch (err) {
-				if (err instanceof UrlFsError && err.code === "ENOENT") return { item, exists: false } as const;
+				if (err instanceof getUrlFilesystem().UrlFsError && err.code === "ENOENT") {
+					return { item, exists: false } as const;
+				}
 				throw err;
 			}
 		}),
@@ -1446,8 +1465,8 @@ export interface ToolScopeOptions {
 	/** Verb used in the "Cannot {action} …" errors for unreachable internal URLs and external URLs. */
 	internalUrlAction: string;
 	/** Filesystem every scope path resolves through; the native search must get its `shellFilesystem()`. */
-	filesystem: InternalUrlFilesystem;
-	/** Refuse internal URLs whose files tools may not write ({@link InternalUrlRouter.fileWritable}); rewrite tools. */
+	filesystem: UrlFilesystem.InternalUrlFilesystem;
+	/** Refuse internal URLs whose files tools may not write ({@link InternalUrls.InternalUrlRouter.fileWritable}); rewrite tools. */
 	fileWritableOnly?: boolean;
 	/** Honor `exactFilePaths` from {@link resolveExplicitSearchPaths} (search-only). */
 	surfaceExactFilePaths?: boolean;
@@ -1489,7 +1508,7 @@ export function searchPathTier(args: unknown): ToolTier {
 				? raw.filter(entry => typeof entry === "string")
 				: [];
 	// Substring scan over the raw entries: delimited lists are only split after approval.
-	return InternalUrlRouter.instance().readTier(entries.join("\n"));
+	return getInternalUrlRouter().readTier(entries.join("\n"));
 }
 
 /**
@@ -1510,7 +1529,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	// local-path semantics (expandPath strips it downstream), so it flows through
 	// the ordinary filesystem pipeline instead of the external-URL resolver.
 	const strictExternalUrlRe = /^(?:https?|ftp|ws|wss):\/\//i;
-	const internalRouter = InternalUrlRouter.instance();
+	const internalRouter = getInternalUrlRouter();
 	const resolvedPathInputs: string[] = [];
 	const urlFiles = new Map<string, string>();
 	/** The distinct files behind each URL name. */
