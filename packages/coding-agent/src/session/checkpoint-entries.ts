@@ -1,8 +1,8 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { stringProperty } from "@oh-my-pi/pi-utils";
 import type { CompletedRewindState } from "../tools/checkpoint";
 import { toolCommandDispatches } from "../tools/tool-commands";
+import { readColdTransiently } from "./cold-store";
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import type { SessionEntry } from "./session-entries";
 
@@ -71,21 +71,18 @@ export function completedRewindFromEntry(entry: SessionEntry): CompletedRewindSt
 	return report.length > 0 ? { report, startedAt, rewoundAt } : undefined;
 }
 
-/** Whether an entry is a successful checkpoint tool result. */
-export function isSuccessfulCheckpointEntry(
-	entry: SessionEntry,
-): entry is SessionEntry & { type: "message"; message: Extract<AgentMessage, { role: "toolResult" }> } {
-	if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
-	return semanticToolResult(entry.message.toolName, entry.message)?.toolName === "checkpoint";
-}
-
-/** Returns the checkpoint start timestamp represented by an entry. */
+/** Read only the checkpoint timestamp out of potentially stowed bash traces. */
 export function checkpointStartedAtFromEntry(entry: SessionEntry): string | undefined {
-	if (!isSuccessfulCheckpointEntry(entry)) return undefined;
-	const details = semanticToolResult(entry.message.toolName, entry.message)?.details;
-	if (details && typeof details === "object") {
-		const startedAt = stringProperty(details, "startedAt");
-		if (startedAt) return startedAt;
-	}
-	return entry.timestamp;
+	if (entry.type !== "message" || entry.message.role !== "toolResult") return undefined;
+	const { message } = entry;
+	return readColdTransiently(() => {
+		const result = semanticToolResult(message.toolName, message);
+		if (result?.toolName !== "checkpoint") return undefined;
+		const { details } = result;
+		if (details && typeof details === "object") {
+			const startedAt = stringProperty(details, "startedAt");
+			if (startedAt) return startedAt;
+		}
+		return entry.timestamp;
+	});
 }

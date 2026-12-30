@@ -474,12 +474,7 @@ import {
 } from "./async-job-delivery";
 import { type AsyncNotifyEntry, type AsyncNotifySource, buildAsyncNotifyBatchMessage } from "./async-notify";
 import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type BashSessionTransition } from "./bash-runner";
-import {
-	checkpointStartedAtFromEntry,
-	completedRewindFromEntry,
-	isSuccessfulCheckpointEntry,
-	semanticToolResult,
-} from "./checkpoint-entries";
+import { checkpointStartedAtFromEntry, completedRewindFromEntry, semanticToolResult } from "./checkpoint-entries";
 import { createAcpToolApprovals } from "./acp-tool-approvals";
 import type { ClientBridge } from "./client-bridge";
 import {
@@ -507,6 +502,7 @@ import {
 	resetWindowsEnabled,
 	SWEEP_MIN_INTERVAL_MS,
 } from "./codex-auto-reset";
+import { readColdTransiently } from "./cold-store";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
@@ -1527,14 +1523,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runStartedAt: number | undefined;
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
 	#runEpoch = 0;
-	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
+	/** Let failed maintenance recognize a routed end without keeping its messages alive. */
+	readonly #settledAgentEnds = new WeakSet<AgentEndEvent>();
 	/** A {@link reloadAll} waiting for the agent to yield. */
 	#queuedReload: { keepCache: boolean; outcome: Promise<ReloadOutcome> } | undefined;
 	/** Pending while a reload swaps extensions; resolves when submissions may continue. */
 	#reloadGate: Promise<void> | undefined;
 	/** Marks work the reload itself runs, with its {@link #reloadGate}. */
 	readonly #reloadScope = new AsyncLocalStorage<Promise<void>>();
-	#settledAgentEnd: AgentEndEvent | undefined;
 	/** A run is open: from its first `agent_start` until its `agent_end` (see {@link isRunActive}). */
 	#runActive = false;
 	/** The open run's latest loop end; undefined while that loop is live or still routing. */
@@ -5840,7 +5836,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const message = toError(error).message;
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
-			if (this.#settledAgentEnd !== event) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
+			if (!this.#settledAgentEnds.has(event)) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
 		} finally {
 			this.#inFlightAgentEndMaintenance.delete(promise);
 			resolve();
@@ -7652,7 +7648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * throws first.
 	 */
 	#endLoop(event: AgentEndEvent, activeMessages: AgentMessage[], loopEpoch: number, options?: LoopEndOptions): void {
-		this.#settledAgentEnd = event;
+		this.#settledAgentEnds.add(event);
 		// Maintenance awaits before routing, and a wake, steer or scheduled continuation can
 		// start the next loop meanwhile. Its `agent_start` already told subscribers the run
 		// goes on, so this end folds into the run instead of being announced after it;
@@ -10796,6 +10792,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	readonly #evalHistory = new WeakMap<
+		readonly SessionEntry[],
+		{ revision: number; scanned: number; found: boolean }
+	>();
+
+	/** Include pre-compaction activity. Only leaf appends preserve both the branch view and body revision. */
+	#historyHasEval(): boolean {
+		const branch = this.sessionManager.getBranchView();
+		const revision = this.sessionManager.bodyRevision;
+		let scan = this.#evalHistory.get(branch);
+		if (scan?.revision !== revision) {
+			scan = { revision, scanned: 0, found: false };
+			this.#evalHistory.set(branch, scan);
+		}
+		if (scan.found || scan.scanned === branch.length) return scan.found;
+		return readColdTransiently(() => {
+			for (; scan.scanned < branch.length; scan.scanned++) {
+				const entry = branch[scan.scanned]!;
+				if (entry.type === "message" && isEvalActivity(entry.message)) {
+					scan.found = true;
+					break;
+				}
+			}
+			return scan.found;
+		});
+	}
+
 	/**
 	 * Eval runtime snapshot to append after `messages`, or `undefined` when there
 	 * is nothing to report or `messages` already ends its eval activity with this
@@ -10804,10 +10827,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
-		const historyHasEval = this.sessionManager
-			.getBranch()
-			.some(entry => entry.type === "message" && isEvalActivity(entry.message));
-		const content = formatEvalStateContext(session, { historyHasEval });
+		const content = formatEvalStateContext(session, { historyHasEval: this.#historyHasEval() });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {
 			const message = messages[index];
@@ -11187,13 +11207,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let i = start; i < branch.length; i++) {
 			const entry = branch[i]!;
 			if (entry.type === "message") messageCount++;
-			if (isSuccessfulCheckpointEntry(entry)) {
+			const startedAt = checkpointStartedAtFromEntry(entry);
+			if (startedAt !== undefined) {
 				completed = undefined;
-				pending = {
-					entryId: entry.id,
-					startedAt: checkpointStartedAtFromEntry(entry) ?? entry.timestamp,
-					messageCount,
-				};
+				pending = { entryId: entry.id, startedAt, messageCount };
 				continue;
 			}
 			const completedFromEntry = completedRewindFromEntry(entry);

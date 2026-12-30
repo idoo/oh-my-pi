@@ -1,14 +1,35 @@
 import { expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage } from "./helpers/agent-session-setup";
+import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
+
+const h = useSessionHarness();
+
+it(
+	"releases the last agent_end event while the session is idle",
+	async () => {
+		const { session, agent } = h.create();
+		const emitEnd = () => {
+			const event = { type: "agent_end" as const, messages: [assistantMessage()] };
+			agent.emitExternalEvent(event);
+			return new WeakRef(event);
+		};
+		agent.emitExternalEvent({ type: "agent_start" });
+		const ref = emitEnd();
+		await session.waitForIdle();
+
+		// The harness keeps the session alive until afterEach, without recording the event.
+		expect(await collected(ref, COLLECT_DEADLINE_MS)).toBe(true);
+	},
+	COLLECT_DEADLINE_MS + 5_000,
+);
 
 /**
  * Run state drives the agent registry (Agent Hub status, `wait`). A streaming edit
  * abort schedules its recovery run before the aborted run's `agent_end` maintenance
  * settles; that late settle must not report the recovery run idle.
  */
-const h = useSessionHarness();
-
 it("reports the streaming-edit recovery run as running, not idle", async () => {
 	const reports: { state: string; streaming: boolean }[] = [];
 	let atFirstSettle: { lastReport: string | undefined; streaming: boolean } | undefined;

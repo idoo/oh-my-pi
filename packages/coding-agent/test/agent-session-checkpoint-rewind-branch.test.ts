@@ -15,12 +15,14 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { readColdTransiently } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { RewindTool, toolCommandDispatches } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 const STARTED_AT = "2026-01-01T00:00:00.000Z";
 const goalSchema = type({ goal: type("string") });
@@ -137,6 +139,7 @@ async function createHarness(
 	responses: MockResponseSource,
 	tools: AgentTool[] = directTools,
 	onAgentEnd?: (willContinue: boolean | undefined) => void,
+	{ fileBacked = false } = {},
 ) {
 	const tempDir = TempDir.createSync("pi-checkpoint-rewind-branch-");
 	const authStorage = await AuthStorage.create(":memory:");
@@ -145,7 +148,10 @@ async function createHarness(
 		authStorage.close();
 		tempDir.removeSync();
 	});
-	const sessionManager = SessionManager.inMemory(tempDir.path());
+	const sessionManager = fileBacked
+		? SessionManager.create(tempDir.path(), tempDir.path())
+		: SessionManager.inMemory(tempDir.path());
+	if (fileBacked) cleanups.push(() => sessionManager.close());
 	let registries = 0;
 
 	/** Session on `sessionManager`; a second call resumes the persisted branch the way a reload does. */
@@ -448,6 +454,38 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		expect(hasToolResult(session.messages, "call_rewind_tool_command")).toBe(false);
 		expect(session.messages).toEqual(session.sessionManager.buildSessionContext().messages);
 		expect(session.getLastCompletedRewind()).toEqual(completed(report));
+	});
+
+	it("recovers a compacted bash checkpoint without keeping its trace in memory", async () => {
+		const { session, reload } = await createHarness([], [bashTool as AgentTool], undefined, { fileBacked: true });
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "inspect", timestamp: 1 });
+		manager.appendMessage(makeAssistantMessage());
+		const checkpointId = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "checkpoint_then_failure",
+			toolName: "bash",
+			content: [{ type: "text", text: "later command failed" }],
+			details: {
+				trace: "trace".repeat(4096),
+				toolCommands: [{ tool: "checkpoint", mode: "execute", exitCode: 0, inner: { startedAt: STARTED_AT } }],
+			},
+			isError: true,
+			timestamp: 2,
+		});
+		const keptId = manager.appendMessage({ role: "user", content: "continue", timestamp: 3 });
+		manager.appendCompaction("summary", undefined, keptId, 1000);
+		await manager.flush();
+
+		const resumed = await reload();
+
+		expect(resumed.getCheckpointState()).toMatchObject({ checkpointEntryId: checkpointId, startedAt: STARTED_AT });
+		const entry = manager.getEntry(checkpointId);
+		if (entry?.type !== "message" || entry.message.role !== "toolResult") throw new Error("Missing bash result");
+		const { message } = entry;
+		// A stowed trace is loaded afresh; a pinned one returns the same object on both reads.
+		const transient = readColdTransiently(() => message.details);
+		expect(message.details).not.toBe(transient);
 	});
 
 	it("rehydrates completed rewind state from the retained report on resume", async () => {

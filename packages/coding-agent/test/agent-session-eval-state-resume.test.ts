@@ -35,9 +35,11 @@ async function seedSession(content: UserMessage["content"] = "use eval"): Promis
 	return file;
 }
 
-/** One omp process on the session file: reopen it and wire an eval-capable session. */
 async function openProcess(file: string, label: string) {
-	const manager = await SessionManager.open(file, sessionDir());
+	return createProcess(await SessionManager.open(file, sessionDir()), label);
+}
+
+function createProcess(manager: SessionManager, label: string) {
 	const { session, mock } = harness.create({
 		mock: { provider: "anthropic", handler: { content: ["OK"] } },
 		sessionManager: manager,
@@ -48,7 +50,7 @@ async function openProcess(file: string, label: string) {
 				cwd: harness.cwd,
 				hasUI: false,
 				settings: Settings.isolated(),
-				getSessionFile: () => file,
+				getSessionFile: () => manager.getSessionFile() ?? null,
 				getSessionSpawns: () => null,
 				getEvalSessionId: () => `eval-resume-${label}`,
 			},
@@ -67,6 +69,34 @@ function expectPrefix(request: Message[], previous: Message[]): void {
 	const strip = (messages: Message[]) => messages.map(message => ({ role: message.role, content: message.content }));
 	expect(strip(request).slice(0, previous.length)).toEqual(strip(previous));
 }
+
+it("detects pre-compaction eval on the active branch without reloading old assistant content", async () => {
+	const { manager, session } = createProcess(SessionManager.create(harness.cwd, sessionDir()), "cold");
+	const root = manager.appendMessage(userMessage("start"));
+	const oldId = manager.appendMessage(assistantMessage("x".repeat(20_000)));
+	manager.appendMessage(userMessage("use eval"));
+	appendEval(manager, "eval-cold");
+	const kept = manager.appendMessage(userMessage("next"));
+	const compacted = manager.appendCompaction("summary", undefined, kept, 5000);
+	await manager.flush();
+
+	const old = manager.getEntry(oldId);
+	if (old?.type !== "message") throw new Error("Missing old assistant message");
+	const isStowed = () => Object.getOwnPropertyDescriptor(old.message, "content")?.get !== undefined;
+	const hasEvalSnapshot = () => {
+		const { messages } = session.buildDisplaySessionContext();
+		return messages.some(message => message.role === "custom" && message.customType === "eval-state-context");
+	};
+	expect(isStowed()).toBe(true);
+	expect(hasEvalSnapshot()).toBe(true);
+	expect(isStowed()).toBe(true);
+
+	manager.branch(root);
+	expect(hasEvalSnapshot()).toBe(false);
+	manager.branch(compacted);
+	expect(hasEvalSnapshot()).toBe(true);
+	expect(isStowed()).toBe(true);
+});
 
 // #15736: each process resuming `eval` history must resend the previous process's request as a prefix, or the prompt
 // cache misses from the eval-state-context slot on. That includes a snapshot an in-process history rewrite (shake,

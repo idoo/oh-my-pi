@@ -47,7 +47,7 @@ import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
-import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
+import { getAnthropicCompactionPayload, invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import { ColdStore, readColdTransiently } from "./cold-store";
 import type { CompactionMethod } from "./compaction";
 import {
@@ -68,6 +68,7 @@ import {
 import {
 	type BuildSessionContextOptions,
 	buildBranchContext,
+	getOpenAiRemoteCompactionPayload,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
@@ -1368,7 +1369,7 @@ export class SessionManager {
 	#entries: SessionEntry[] = [];
 	#index = new SessionEntryIndex();
 	/**
-	 * Spill space for the bulky fields of messages outside the model's context ({@link #stowColdEntries});
+	 * Spill space for the bulky fields of entries outside the model's context ({@link #stowColdEntries});
 	 * `undefined` until first needed, `null` when it could not be created.
 	 */
 	#cold: ColdStore | null | undefined;
@@ -2227,7 +2228,9 @@ export class SessionManager {
 			withLoopPhase("session.rewrite", () =>
 				readColdTransiently(() => {
 					do {
-						const line = this.#lineFor(entries[next++]);
+						const entry = entries[next++];
+						// Persistence probes preserveData repeatedly; load cold fields once for this line only.
+						const line = this.#lineFor(entry.type === "compaction" ? { ...entry } : entry);
 						bytes += Buffer.byteLength(line, "utf8");
 						lines.push(line);
 					} while (next < entries.length && (!sliced || performance.now() < deadline));
@@ -5034,6 +5037,7 @@ export class SessionManager {
 	appendResetBoundary(): string {
 		const entry: ResetBoundaryEntry = { type: "reset_boundary", ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
+		this.#stowColdEntries();
 		return entry.id;
 	}
 
@@ -5057,30 +5061,49 @@ export class SessionManager {
 	}
 
 	/**
-	 * Stow the bulky fields of messages outside the model's context (before the kept point of the active
-	 * branch's latest compaction, or off the branch) in {@link ColdStore} spill space next to the session
-	 * file. Compaction shrinks the context, never the journal: without this a long session's memory grows
-	 * with its whole history. Reading a stowed field loads it back. File-backed sessions only.
+	 * Stow bulky fields of messages and compactions outside the active context in {@link ColdStore}.
+	 * Compaction and `/clear` shrink the context, never the journal. Reading a stowed field loads it
+	 * back. File-backed sessions only.
 	 */
 	#stowColdEntries(): void {
 		const sessionFile = this.#sessionFile;
 		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
 		if (this.#cold === null) return;
 		const branch = this.#index.branchView();
-		const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
-		let contextStart = 0;
-		if (compactionAt >= 0) {
-			const compaction = branch[compactionAt] as CompactionEntry;
-			const keptAt = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-			// A kept point off the branch: leave the branch whole rather than guess the context.
-			contextStart = keptAt === -1 ? 0 : Math.min(keptAt, compactionAt);
+		const boundaryAt = branch.findLastIndex(entry => entry.type === "compaction" || entry.type === "reset_boundary");
+		const boundary = branch[boundaryAt];
+		let contextStart = boundaryAt + 1;
+		if (boundary?.type === "compaction") {
+			const keptAt = branch.findIndex(entry => entry.id === boundary.firstKeptEntryId);
+			if (keptAt >= 0 && keptAt < boundaryAt) {
+				contextStart = keptAt;
+			} else if (
+				boundary.providerReplayThroughEntryId &&
+				(getOpenAiRemoteCompactionPayload(boundary) ||
+					(boundary.firstKeptEntryId === "" && getAnthropicCompactionPayload(boundary.preserveData)))
+			) {
+				// With no kept point, only a native replay can retain turns between its snapshot and commit.
+				const snapshotAt = branch.findIndex(entry => entry.id === boundary.providerReplayThroughEntryId);
+				if (snapshotAt >= 0 && snapshotAt < boundaryAt) contextStart = snapshotAt + 1;
+			}
 		}
 		const context = new Set<string>();
-		for (let index = contextStart; index < branch.length; index++) context.add(branch[index].id);
+		for (let index = contextStart; index < branch.length; index++) {
+			const entry = branch[index];
+			if (entry.type === "message") context.add(entry.id);
+		}
 		for (const entry of this.#entries) {
-			if (entry.type !== "message" || context.has(entry.id)) continue;
+			if (entry.type !== "message" && entry.type !== "compaction") continue;
+			// Older compactions can sit inside even a very long kept tail. Only the latest boundary emits.
+			if (entry.type === "compaction" ? entry === boundary : context.has(entry.id)) continue;
 			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
 			if (!this.#cold) return;
+			if (entry.type === "compaction") {
+				this.#cold.stow(entry, "summary");
+				this.#cold.stow(entry, "preserveData");
+				this.#cold.stow(entry, "details");
+				continue;
+			}
 			const message = entry.message;
 			let stowed = false;
 			switch (message.role) {
