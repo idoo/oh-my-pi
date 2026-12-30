@@ -68,8 +68,9 @@ export function pictureRows(
 	options: { readonly label: string; readonly cells?: boolean },
 ): ImageRows | undefined {
 	const fallback = truncate(options.label, cx.width);
-	const entry = picture.blob ? getBlob(picture.blob) : undefined;
-	if (!cx.images || !entry || !picture.blob || !picture.w || !picture.h) return undefined;
+	if (!cx.images || !picture.blob || !picture.w || !picture.h || cx.images.supported?.() === false) return undefined;
+	const entry = getBlob(picture.blob);
+	if (!entry) return undefined;
 	const cell = cx.images.cell();
 	const max = picture.max ?? picture.term?.max;
 	const maxColumns = Math.max(1, Math.min(cx.width, extentCells(max?.w, cx.width) ?? cx.width));

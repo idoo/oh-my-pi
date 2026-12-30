@@ -41,7 +41,7 @@ import {
 	type TspHelloOptions,
 	type TspHelloReply,
 } from "./apc";
-import { getBlob } from "./blobs";
+import { getBlob, hasBlob } from "./blobs";
 
 /** How long the first frame's `blobs` query may stay unanswered before uploading anyway. */
 export const BLOB_REPLY_MS = 3000;
@@ -318,7 +318,7 @@ export class TspConnection {
 	ensureBlobs(ids: Iterable<string>): void {
 		const fresh: string[] = [];
 		for (const id of ids) {
-			if (this.#held.has(id) || this.#asking.has(id) || !getBlob(id)) continue;
+			if (this.#held.has(id) || this.#asking.has(id) || !hasBlob(id)) continue;
 			if (!fresh.includes(id)) fresh.push(id);
 		}
 		if (fresh.length === 0) return;

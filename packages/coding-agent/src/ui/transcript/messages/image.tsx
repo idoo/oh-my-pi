@@ -8,7 +8,7 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, hasBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
@@ -25,7 +25,7 @@ const blobIds = new Map<string, string>();
 export function imageBlob(image: ImagePart): string {
 	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
 	let id = blobIds.get(cacheKey);
-	if (id === undefined || !getBlob(id)) {
+	if (id === undefined || !hasBlob(id)) {
 		id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
 		blobIds.set(cacheKey, id);
 	}
@@ -141,9 +141,10 @@ export function ImageNode(props: {
 }): JSXNode {
 	const { image } = props;
 	let source = imageSources.get(image);
-	if (!source || source.data !== image.data || source.mimeType !== image.mimeType || !getBlob(source.blob)) {
+	if (!source || source.data !== image.data || source.mimeType !== image.mimeType || !hasBlob(source.blob)) {
 		const blob = imageBlob(image);
-		const size = readImageHeaderDimensions(getBlob(blob)!.bytes);
+		const entry = getBlob(blob);
+		const size = entry && readImageHeaderDimensions(entry.bytes);
 		source = { data: image.data, mimeType: image.mimeType, blob, size };
 		imageSources.set(image, source);
 	}

@@ -160,6 +160,8 @@ export interface PaintContext {
  * image referenced while that block is cached.
  */
 export interface PaintImages {
+	/** Reactive capability check before loading a picture just to draw its fallback label. */
+	supported?(): boolean;
 	rows(source: ImageSource, request: ImageRequest): ImageRows;
 	/**
 	 * The cell images are laid out in, in pixels: the terminal's cell as it

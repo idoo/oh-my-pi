@@ -287,6 +287,7 @@ export function driverImages(
 	capabilities: () => TerminalCapabilities,
 ): PaintImages {
 	return {
+		supported: () => capabilities().images !== null,
 		rows: (source, request) => images.rows(source, request),
 		cell: () => {
 			const caps = capabilities();

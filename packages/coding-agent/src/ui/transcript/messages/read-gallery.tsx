@@ -147,9 +147,10 @@ interface Look {
 /** The {@link Look} of `image`, read from `file` when one stands behind it. */
 function lookOf(image: ImageContent, file: string | undefined): Look {
 	const blob = imageBlob(image);
+	const entry = getBlob(blob);
 	return {
 		blob,
-		size: readImageHeaderDimensions(getBlob(blob)!.bytes),
+		size: entry && readImageHeaderDimensions(entry.bytes),
 		name: file ? path.basename(file) : "Image",
 	};
 }
