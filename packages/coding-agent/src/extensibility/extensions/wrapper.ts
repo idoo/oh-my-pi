@@ -218,6 +218,15 @@ function safetyCheckLines(checks: readonly ComputerSafetyCheck[], redact?: (text
 	});
 }
 
+// Detached tools can keep this callback after execute settles. Keep the call context out of its scope.
+function secretProtectedUpdate<TParameters extends TSchema, TDetails>(
+	toolName: string,
+	onUpdate: AgentToolUpdateCallback<TDetails, TParameters>,
+	secrets: NonNullable<AgentToolContext["toolSecrets"]>,
+): AgentToolUpdateCallback<TDetails, TParameters> {
+	return update => secrets.deliverUpdate(update, toolName, safe => onUpdate(safe as typeof update));
+}
+
 /**
  * Wraps a tool with extension callbacks for interception.
  * - Emits tool_call event before execution (can block)
@@ -277,9 +286,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolCallId,
 					params,
 					signal,
-					secrets && onUpdate
-						? update => secrets.deliverUpdate(update, this.tool.name, safe => onUpdate(safe as typeof update))
-						: onUpdate,
+					secrets && onUpdate ? secretProtectedUpdate(this.tool.name, onUpdate, secrets) : onUpdate,
 					context,
 					finish => {
 						finishCard = finish;
