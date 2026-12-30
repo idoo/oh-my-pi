@@ -867,9 +867,14 @@ export class TermBackend {
 			if (pending.marked) for (const key of pending.marked.keys()) this.#marked.add(key);
 			if (replay) this.#withContent.clear();
 			for (const node of pending.content) this.#withContent.add(node);
+			// Only whole blocks acknowledged by the driver are cold. A replay painted the old prefix too.
+			if (pending.replayed) {
+				for (let i = 0; i < pending.replayed.length; i++) releasePaintCache(pending.main[i]!, true);
+			}
 			for (const node of pending.nodes) {
 				this.#committed.add(node);
 				this.#emitted.delete(node);
+				releasePaintCache(node, true);
 			}
 			const head = pending.head;
 			if (head) {

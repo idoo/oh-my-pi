@@ -263,28 +263,59 @@ const kCache = Symbol("pi-tui.term.paint-cache");
 interface PaintEntry {
 	readonly block: Accessor<Block>;
 	readonly dispose: () => void;
+	readonly rootId: number;
 }
 
 interface PaintCache {
 	/** The environment the entries were painted in (one terminal backend per node in practice). */
 	readonly env: PaintEnvironment;
-	/** Cache entries by `${width}x${height}`; a node is usually painted at one or two sizes. */
+	/** Size entries scoped to the top-level block that painted them. */
 	readonly entries: Map<string, PaintEntry>;
+	/** Entries painted through this top-level block, including children it has since collapsed. */
+	descendants?: Set<WeakRef<PaintEntry>>;
+	pruneAt?: number;
+	/** The first acquired image pins this block for replay; checking capabilities alone does not. */
+	images?: PaintImages;
+	hasImage?: boolean;
 }
 
 interface CachedNode {
 	[kCache]?: PaintCache;
 }
 
-/** Most sizes cached per node before the oldest is dropped. */
+/** Most sizes cached per node and top-level block before the oldest is dropped. */
 const MAX_SIZES_PER_NODE = 4;
+
+/** Unowned children can disappear without dispose(). Don't retain them or accumulate dead handles. */
+function trackDescendant(root: PaintCache, entry: PaintEntry): WeakRef<PaintEntry> {
+	const entries = (root.descendants ??= new Set());
+	if (entries.size >= (root.pruneAt ?? 64)) {
+		for (const ref of entries) if (!ref.deref()) entries.delete(ref);
+		root.pruneAt = Math.max(64, entries.size * 2);
+	}
+	const ref = new WeakRef(entry);
+	entries.add(ref);
+	return ref;
+}
 
 /**
  * Paint `node` at a size in `env`, through its per-size cache. Painting a
  * node whose kind has no painter throws: every kind must be covered.
  */
 export function paintNode(env: PaintEnvironment, node: UiNode, width: number, height?: number): Block {
-	const size = `${width}x${height ?? ""}`;
+	return paintAt(env, node, width, height, node.id);
+}
+
+/** A child moved to a different block must not share subscriptions with the retiring block. */
+function paintAt(
+	env: PaintEnvironment,
+	node: UiNode,
+	width: number,
+	height: number | undefined,
+	rootId: number,
+	root?: PaintCache,
+): Block {
+	const size = `${rootId}:${width}x${height ?? ""}`;
 	const holder = node as CachedNode;
 	let cache = holder[kCache];
 	if (cache && cache.env !== env) releasePaintCache(node);
@@ -297,47 +328,75 @@ export function paintNode(env: PaintEnvironment, node: UiNode, width: number, he
 	let entry = cache.entries.get(size);
 	if (!entry) {
 		if (cache.entries.size >= MAX_SIZES_PER_NODE) {
-			const oldest = cache.entries.keys().next().value;
-			if (oldest !== undefined) {
-				cache.entries.get(oldest)?.dispose();
-				cache.entries.delete(oldest);
+			let oldest: PaintEntry | undefined;
+			let sizes = 0;
+			for (const candidate of cache.entries.values()) {
+				if (candidate.rootId !== rootId) continue;
+				oldest ??= candidate;
+				if (++sizes === MAX_SIZES_PER_NODE) {
+					oldest.dispose();
+					break;
+				}
 			}
 		}
-		const cx = createContext(env, width, height);
 		// Detached from whatever paint is running: the entry lives until the node retires or is evicted.
-		entry = createRoot(dispose => ({
-			block: computed(
-				() => {
-					if (node.props().hidden === true) return EMPTY_BLOCK;
-					const painter = painterFor(node);
-					if (!painter) throw new Error(`pi-tui: no terminal painter for <${node.kind}>`);
-					return painter(node, cx);
+		const owner = cache;
+		let ref: WeakRef<PaintEntry> | undefined;
+		entry = createRoot(dispose => {
+			const current: PaintEntry = {
+				dispose() {
+					if (ref) root?.descendants?.delete(ref);
+					owner.entries.delete(size);
+					dispose();
 				},
-				{ equals: sameBlock },
-			),
-			dispose,
-		}));
+				rootId,
+				block: computed(
+					() => {
+						if (node.props().hidden === true) return EMPTY_BLOCK;
+						const painter = painterFor(node);
+						if (!painter) throw new Error(`pi-tui: no terminal painter for <${node.kind}>`);
+						return painter(node, cx);
+					},
+					{ equals: sameBlock },
+				),
+			};
+			const cx = createContext(env, width, height, rootId, root ?? owner);
+			return current;
+		});
+		if (root) ref = trackDescendant(root, entry);
 		cache.entries.set(size, entry);
 	}
 	return entry.block();
 }
 
-/** Drop every cached block of `node`. */
-export function releasePaintCache(node: UiNode): void {
+/** Drop cached blocks. Dropping an image reference during retirement could leave blank rows on replay. */
+export function releasePaintCache(node: UiNode, retiring = false): void {
 	const cache = (node as CachedNode)[kCache];
-	if (!cache) return;
-	for (const entry of cache.entries.values()) entry.dispose();
-	cache.entries.clear();
+	if (!cache || (retiring && cache.hasImage)) return;
+	for (const entry of cache.entries.values()) if (!retiring || entry.rootId === node.id) entry.dispose();
+	if (cache.descendants) {
+		for (const child of cache.descendants) child.deref()?.dispose();
+		cache.descendants = undefined;
+		cache.pruneAt = undefined;
+	}
+	cache.images = undefined;
+	cache.hasImage = false;
 }
 
-function createContext(env: PaintEnvironment, width: number, height: number | undefined): PaintContext {
+function createContext(
+	env: PaintEnvironment,
+	width: number,
+	height: number | undefined,
+	rootId: number,
+	root: PaintCache,
+): PaintContext {
 	return {
 		width,
 		height,
 		get theme() {
 			return env.theme();
 		},
-		paint: (child, childWidth, childHeight) => paintNode(env, child, childWidth, childHeight),
+		paint: (child, childWidth, childHeight) => paintAt(env, child, childWidth, childHeight, rootId, root),
 		now: smooth => env.clock(smooth),
 		focused: node => env.focus() === node,
 		hovered: node => {
@@ -356,7 +415,20 @@ function createContext(env: PaintEnvironment, width: number, height: number | un
 		get textSizing() {
 			return env.textSizing?.() ?? false;
 		},
-		images: env.images,
+		get images() {
+			const images = env.images;
+			if (!images) return undefined;
+			// A capability check alone does not pin anything. Only rows() acquires the image.
+			return (root.images ??= {
+				rows(source, request) {
+					root.hasImage = true;
+					return images.rows(source, request);
+				},
+				cell: () => images.cell(),
+				rasterCell: () => images.rasterCell(),
+				pending: images.pending && (() => images.pending!()),
+			});
+		},
 	};
 }
 

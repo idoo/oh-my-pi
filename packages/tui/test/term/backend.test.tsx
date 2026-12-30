@@ -1,10 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { onCleanup, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { createSurface, type Surface, type SurfaceTemplate, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend, type TermBackendOptions } from "@oh-my-pi/pi-tui/term/backend";
-import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { defineRolePainter, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 
 import { Vt } from "../driver-output/vt";
@@ -136,6 +136,43 @@ describe("TermBackend animation", () => {
 	});
 });
 
+describe("paint cache ownership", () => {
+	it("keeps a column reactive when its child fills its own width cache", () => {
+		const env = staticEnvironment(PLAIN_THEME);
+		const rows = signal(["before"]);
+		const child = (<rows lines={rows} />) as UiNode;
+		const column = (<col>{child}</col>) as UiNode;
+		expect(paintNode(env, column, 80).rows).toEqual(["before"]);
+		for (let width = 80; width <= 83; width++) paintNode(env, child, width);
+		rows.set(["after"]);
+		expect(paintNode(env, column, 80).rows).toEqual(["after"]);
+	});
+
+	it("lets a live column's replaced, unowned children be collected", async () => {
+		const env = staticEnvironment(PLAIN_THEME);
+		const child = signal<UiNode | null>(null);
+		const column = (<col>{child}</col>) as UiNode;
+		const replaced: WeakRef<UiNode>[] = [];
+		for (let i = 0; i < 8; i++) {
+			const node = (<rows lines={[String(i)]} />) as UiNode;
+			replaced.push(new WeakRef(node));
+			child.set(node);
+			expect(paintNode(env, column, 80).rows).toEqual([String(i)]);
+		}
+		child.set((<rows lines={["current"]} />) as UiNode);
+		paintNode(env, column, 80);
+		// End the WeakRef creation turn; a conservative stack scan can pin the last child.
+		let live = replaced.length;
+		for (let turn = 0; turn < 5 && live > 1; turn++) {
+			await Bun.sleep(0);
+			Bun.gc(true);
+			live = replaced.filter(ref => ref.deref()).length;
+		}
+		expect(live).toBeLessThanOrEqual(1);
+		expect(paintNode(env, column, 80).rows).toEqual(["current"]);
+	});
+});
+
 describe("TermBackend main surface", () => {
 	it("redraws the dock without reading retired blocks and replays the surviving prefix after removal", () => {
 		const dock = signal(["idle"]);
@@ -189,6 +226,94 @@ describe("TermBackend main surface", () => {
 		backend.renderNow();
 		expect(driver.frames.at(-1)?.history?.kind).toBe("replay");
 		expect(driver.transcript).toEqual(["b", "t0", "t1", "ready"]);
+	});
+
+	it("releases nested paints only after whole blocks reach history, including on replay", () => {
+		const released: string[] = [];
+		defineRolePainter("rows", "test.retirement", (node, cx) => {
+			const { lines: rows } = node.props() as { lines: readonly string[] };
+			expect(cx.images).toBeDefined();
+			onCleanup(() => released.push(`${rows[0]}:${cx.width}`));
+			return { rows };
+		});
+		const cell = () => ({ w: 8, h: 16 });
+		const images = {
+			cell,
+			rasterCell: cell,
+			rows(): never {
+				throw new Error("text-only paints must not acquire images");
+			},
+		};
+		const hidden = vi.fn(() => <text text="hidden" />);
+		const template = () => ({
+			main: [
+				<col>
+					<rows role="test.retirement" lines={["old"]} />
+					<col hidden>{hidden}</col>
+				</col>,
+				<rows role="test.retirement" lines={["head", "tail"]} />,
+				<rows role="test.retirement" lines={["live"]} />,
+			],
+		});
+		const { driver, surface, render } = mount(template, { images });
+		const [whole, partial] = surface.main();
+		const child = whole!.children()[0]!;
+		settle(whole!);
+		settle(partial!);
+		// A second width, with room for only the tail of the second settled block and the live block.
+		const width = driver.columns;
+		driver.resize(width + 1, 2);
+		driver.ack = false;
+		render();
+		expect(driver.frames.at(-1)?.history?.rows).toEqual(["old", "head"]);
+		expect(released).toEqual([]);
+
+		driver.ack = true;
+		expect(render()).toEqual(["tail", "live"]);
+		expect(released.sort()).toEqual([`old:${width}`, `old:${width + 1}`]);
+		expect(child.disposed).toBe(false);
+
+		driver.replay();
+		expect(render()).toEqual(["tail", "live"]);
+		expect(driver.transcript).toEqual(["old", "head", "tail", "live"]);
+		expect(released).toEqual([`old:${width}`, `old:${width + 1}`, `old:${width + 1}`]);
+		expect(hidden).not.toHaveBeenCalled();
+	});
+
+	it("releases a collapsed child without freezing its sibling moved to a live column on resize", () => {
+		let released = 0;
+		defineRolePainter("rows", "test.collapsed", () => {
+			onCleanup(() => released++);
+			return { rows: ["detail"] };
+		});
+		const expanded = signal(true);
+		const live = signal(["before"]);
+		const { driver, surface, render } = mount(() => {
+			// Both nodes belong to the surface, not to either column's dynamic region.
+			const detail = <rows role="test.collapsed" lines={[]} />;
+			const moving = <rows lines={live} />;
+			return {
+				main: [
+					<col>{() => (expanded() ? [detail, moving] : <rows lines={["summary"]} />)}</col>,
+					<col>{() => !expanded() && moving}</col>,
+				],
+			};
+		});
+		const [a, b] = surface.main();
+		const [detail, moving] = a!.children();
+		expect(render()).toEqual(["detail", "before"]);
+		const width = driver.columns;
+		driver.onResize(columns => expanded.set(columns >= width));
+		driver.resize(width - 1, 1);
+		settle(a!);
+		expect(render()).toEqual(["before"]);
+		expect(driver.history).toEqual(["summary"]);
+		expect(b!.children()[0]).toBe(moving);
+		expect(detail!.disposed).toBe(false);
+		expect(released).toBe(1);
+
+		live.set(["after"]);
+		expect(render()).toEqual(["after"]);
 	});
 
 	it("moves settled rows into history exactly once, only the rows the live tail cannot fit", () => {
