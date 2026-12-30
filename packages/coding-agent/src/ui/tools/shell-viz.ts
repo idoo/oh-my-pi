@@ -35,6 +35,11 @@ interface CachedFrame {
 }
 type FrameOwner = (ShellTrace | RunTrace) & { [kFrame]?: CachedFrame };
 
+// Keep the reader out of the scope that captures the trace for async rendering.
+function frameReader(frame: ShellFrame): Accessor<ShellFrame> {
+	return () => frame;
+}
+
 /**
  * Whether `next` differs from `prev` solely by appended/coalesced journal `Output` records
  * (and run-clock advancement), with no unit/node state change, no status or root vpid change,
@@ -141,7 +146,11 @@ export function presentShellTrace(
 	const options = shellPresentationOptions(preferences, trace, true);
 	const key = JSON.stringify(options);
 	const cached = owner[kFrame];
-	if (cached?.key === key && cached.revision === revision) return cached.read();
+	if (cached?.key === key && cached.revision === revision) {
+		// Once polling stops, keep the presentation but release the live delta baseline.
+		if (!polled && cached.trace) owner[kFrame] = { key, revision, read: cached.read };
+		return cached.read();
+	}
 
 	// In live view (`omitOutput: true`, no replay cursor), a snapshot whose only changes since
 	// the last exact live render are journal `Output` records cannot change rows, watches,
@@ -158,7 +167,7 @@ export function presentShellTrace(
 		isOutputOnlyTraceDelta(cached.trace, trace)
 	) {
 		const frame = withLiveTimeline(cached.frame, trace);
-		owner[kFrame] = { key, revision, trace, frame, read: () => frame };
+		owner[kFrame] = { key, revision, trace, frame, read: frameReader(frame) };
 		return frame;
 	}
 
@@ -176,11 +185,8 @@ export function presentShellTrace(
 		} catch (error) {
 			frame = unavailable(error);
 		}
-		const settled = frame;
-		next =
-			exact && settled
-				? { key, revision, trace, frame: settled, read: () => settled }
-				: { key, revision, read: () => settled };
+		const read = frameReader(frame);
+		next = exact && frame ? { key, revision, trace, frame, read } : { key, revision, read };
 	} else {
 		const frame = signal<ShellFrame>(null);
 		const render = async (): Promise<ShellVizPresentation | undefined> => {

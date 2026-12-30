@@ -172,6 +172,41 @@ describe("a bash call's shell presentation", () => {
 		rebuilt.dispose();
 	});
 
+	it("keeps the last frame and replay without retaining the full polled snapshot after settlement", async () => {
+		const prefs = defaultShellVizPreferences();
+		const command = "echo first; echo second";
+		// Keep several runs mounted: the collector can pin the last dropped snapshot.
+		const settled = await Promise.all(
+			[0, 1, 2, 3].map(async () => {
+				const { trace } = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
+				const live = trace && attachedShellVisualization(trace);
+				if (!trace || !live) throw new Error("Expected a live run");
+				expect(live.version()).toBe(trace.seq);
+				const frame = presentShellTrace(trace, prefs, true);
+				const stored = persistedShellTrace(trace);
+				if (!frame || !stored) throw new Error("Expected a live frame and a persisted trace");
+				expect(presentShellTrace(stored, prefs, false)).toBe(frame);
+				return { live, stored, frame, full: new WeakRef(trace) };
+			}),
+		);
+
+		expect(await liveAfterGc(settled.map(entry => entry.full))).toBeLessThanOrEqual(1);
+		for (const { live, stored, frame } of settled) {
+			expect(presentShellTrace(stored, prefs, false, live)).toBe(frame);
+		}
+
+		const { stored } = settled[0]!;
+		const cursor = (stored.history?.findIndex(event => event.kind === "Output") ?? -1) + 1;
+		expect(cursor).toBeGreaterThan(0);
+		const call = new ToolCall({ id: "settled", name: "bash", args: { command } });
+		call.setArgsComplete();
+		call.updateResult({ content: [{ type: "text", text: "first\nsecond\n" }], details: { trace: stored } }, false);
+		call.shellVizAction(`seek:${cursor}`);
+		const replay = await nextPresentation(call, frame => frame.timeline.cursor === cursor);
+		expect(replay.output).toBe("first\n");
+		call.dispose();
+	});
+
 	it("advances live output without rebuilding the rows, but replays the requested journal position", async () => {
 		const command = "echo hello";
 		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
