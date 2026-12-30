@@ -19,6 +19,7 @@ import {
 import { AgentRegistry, agentTranscriptStorage } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -41,7 +42,7 @@ import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publi
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { stubTool, useSessionHarness } from "../helpers/agent-session-9";
@@ -907,6 +908,42 @@ describe("history:// protocol", () => {
 		const first = await read("history://current/full?turns=1&budget=4000");
 		expect(first.content).toContain("oldest raw request survives");
 		expect(first.content).not.toContain("middle raw request survives");
+	});
+
+	it("reads only selected tool results and leaves their content stowed", async () => {
+		const output = "missing file: ".repeat(200) + "notes.txt";
+		const result = toolResult("old", "read", output, { isError: true });
+		expect(ColdStore.open(os.tmpdir())?.stow(result, "content")).toBe(true);
+		const load = Object.getOwnPropertyDescriptor(result, "content")?.get;
+		if (!load) throw new Error("Expected the old result to be stowed");
+		let reads = 0;
+		Object.defineProperty(result, "content", {
+			get() {
+				reads++;
+				return load.call(this);
+			},
+		});
+
+		const entries = journalEntries([
+			{ type: "message", id: "ask", message: userMessage("read the notes") },
+			{ type: "message", id: "call", message: toolCall("old", "read", { path: "notes.txt" }) },
+			{ type: "message", id: "result", message: result },
+			{ type: "message", id: "next", message: userMessage("next question") },
+		]) as SessionEntry[];
+		const read = (query: string) =>
+			InternalUrlRouter.instance().resolve(`history://current/full?${query}`, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => entries,
+			});
+
+		expect((await read("turns=-1")).content).toContain("next question");
+		expect(reads).toBe(0);
+
+		const first = await read("turns=1&detail=full");
+		expect(first.content).toContain(`call read ✗${formatNumber(output.length)}`);
+		expect(first.content).toContain(`result: ${output}`);
+		expect(reads).toBe(1);
+		expect(Object.getOwnPropertyDescriptor(result, "content")?.get).toBeDefined();
 	});
 
 	it("keeps every entry of the selected branch in queried current history", async () => {

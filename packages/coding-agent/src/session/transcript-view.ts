@@ -18,10 +18,12 @@
  * drops could show is left out before any that fits.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
 import { flattenLine, formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import { cleanTinyMessage, truncateTinyMessage } from "../tiny/message-preproc";
 import { previewLine } from "../utils/render-utils";
+import { readColdTransiently } from "./cold-store";
 import { isUserCompanionNotice } from "./queued-messages";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";
 import { localMinute, overlapsWindow, type TimeWindow } from "./time-window";
@@ -154,7 +156,7 @@ interface CallItem {
 
 interface CallResult {
 	at: number;
-	text: string;
+	text: string | ToolResultMessage;
 	isError: boolean;
 }
 
@@ -288,7 +290,7 @@ export function renderTranscriptMessages(
 				break;
 			}
 			case "toolResult":
-				builder.result(at, message.toolName, message.toolCallId, contentToText(message.content), message.isError);
+				builder.result(at, message.toolName, message.toolCallId, message, message.isError);
 				break;
 			default: {
 				const line = formatHistoryEventLine(omitThinking ? diagnosticTranscriptMessage(message) : message);
@@ -336,7 +338,13 @@ class TurnBuilder {
 	}
 
 	/** A call's result, joined to its call; a result whose call is not in view stands alone. */
-	result(at: number, tool: string | undefined, callId: string | undefined, text: string, isError: boolean): void {
+	result(
+		at: number,
+		tool: string | undefined,
+		callId: string | undefined,
+		text: CallResult["text"],
+		isError: boolean,
+	): void {
 		const result = { at, text, isError };
 		const item = callId ? this.#calls.get(callId) : undefined;
 		if (item && !item.result) item.result = result;
@@ -478,7 +486,7 @@ function promptBlock(turn: Turn, item: TextItem, level: TranscriptDetail, clock:
 function callBlock(item: CallItem, detail: TranscriptDetails): Block {
 	let text = `call ${callLine(item, detail.call)}`;
 	if (item.result && detail.result !== "omit") {
-		const output = item.result.text;
+		const output = resultTextOf(item.result);
 		// Tool output keeps its code: it is what the tool returned, not prose around it.
 		text += `\nresult: ${detail.result === "full" ? indent(output) : cut(Bun.stripANSI(output), detail.result)}`;
 	}
@@ -604,7 +612,7 @@ function outcomeOf(calls: readonly CallItem[]): string {
 	for (const call of calls) {
 		if (!call.result) continue;
 		returned++;
-		chars += call.result.text.length;
+		chars += resultTextOf(call.result).length;
 		if (call.result.isError) failed++;
 	}
 	if (returned === 0) return "…";
@@ -621,6 +629,14 @@ function callLine(item: CallItem, level: TranscriptDetail): string {
 	if (item.args === undefined || level === "omit" || level === "brief") return `${item.tool} ${outcome}`;
 	if (level === "normal") return `${item.tool}: ${formatToolCallPrimaryArg(item.tool, argsOf(item))} · ${outcome}`;
 	return `${item.tool} ${outcome}: ${typeof item.args === "string" ? item.args : JSON.stringify(item.args)}`;
+}
+
+/** Read a selected result once across detail rungs, leaving the session's content stowed. */
+function resultTextOf(result: CallResult): string {
+	const source = result.text;
+	if (typeof source === "string") return source;
+	result.text = readColdTransiently(() => contentToText(source.content));
+	return result.text;
 }
 
 /** A call's arguments as an object, parsing the scanner's JSON once. */
